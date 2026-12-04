@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "revision": 1,
+  "appleOnDevice": true,
+  "routes": [
+    {
+      "id": "kilo",
+      "endpoint": "https://ai-gateway.kilo.ai/api/v1/chat/completions",
+      "modelsURL": "https://ai-gateway.kilo.ai/api/v1/models",
+      "preferredModelPrefixes": ["liquid/"],
+      "excludedModelPrefixes": ["nvidia/"],
+      "enabled": true,
+      "timeoutSeconds": 20,
+      "rateLimitCooldownSeconds": 3600,
+      "rateLimitScope": "provider"
+    },
+    {
+      "id": "ovhCloud",
+      "endpoint": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions",
+      "model": "gemma-4-26b-a4b",
+      "enabled": false,
+      "timeoutSeconds": 20,
+      "rateLimitCooldownSeconds": 60,
+      "rateLimitScope": "model"
+    }
+  ]
+}
