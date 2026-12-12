@@ -56,7 +56,7 @@ public struct AIEndpoint: Codable, Sendable, Hashable {
       (model == nil) != (modelsURL == nil)
     else { throw AIRoutingConfigurationError.invalidRoute(id) }
     if let model {
-      guard model.count <= 256, ProviderHTTP.isCredential(model), !model.hasPrefix("nvidia/") else {
+      guard model.count <= 256, ProviderHTTP.isVisibleASCII(model), !model.hasPrefix("nvidia/") else {
         throw AIRoutingConfigurationError.invalidRoute(id)
       }
       if provider == .kilo, !model.hasSuffix(":free") {
@@ -70,7 +70,7 @@ public struct AIEndpoint: Codable, Sendable, Hashable {
     for prefixes in [preferredModelPrefixes ?? [], excludedModelPrefixes ?? []] {
       guard prefixes.count <= 16,
         prefixes.allSatisfy({
-          $0.count <= 128 && ProviderHTTP.isCredential($0)
+          $0.count <= 128 && ProviderHTTP.isVisibleASCII($0)
         })
       else { throw AIRoutingConfigurationError.invalidRoute(id) }
     }
@@ -111,102 +111,21 @@ public struct AIRoutingConfiguration: Codable, Sendable, Equatable {
     return configuration
   }
 
-  static var bundled: Self {
-    let specifications = [
-      (
-        "kilo", "https://ai-gateway.kilo.ai/api/v1/chat/completions", nil as String?,
-        "https://ai-gateway.kilo.ai/api/v1/models" as String?, 3_600.0
-      ),
-      (
-        "ovhCloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions",
-        "gemma-4-26b-a4b" as String?, nil as String?, 60.0
-      ),
-    ]
-    let routes = specifications.map { id, address, model, catalog, delay in
-      return AIEndpoint(
-        id: id, endpoint: ProviderHTTP.fixedURL(address), model: model,
-        modelsURL: catalog.map(ProviderHTTP.fixedURL),
-        preferredModelPrefixes: id == "kilo" ? ["liquid/"] : nil,
-        rateLimitCooldownSeconds: delay, rateLimitScope: id == "ovhCloud" ? .model : .provider)
-    }
-    return Self(revision: 0, routes: routes)
-  }
-
-}
-
-public enum AIRoutingConfigurationError: Error, Sendable, Equatable {
-  case invalidDocument
-  case unsupportedVersion(Int)
-  case invalidRoute(String)
-  case invalidRefreshInterval
-  case noSource
-  case refreshInProgress
-  case superseded
-  case staleRevision
-  case conflictingRevision
-  case httpStatus(Int)
-  case sourceFailure(String)
-}
-
-public enum AIRoutingConfigurationSource: Sendable {
-  case https(URL)
-  case loader(@Sendable () async throws -> Data)
-}
-
-public struct AIRoutingConfigurationStatus: Sendable, Equatable {
-  public let revision: Int
-  public let lastUpdatedAt: Date?
-  public let nextRefreshAt: Date?
-  public let isRefreshing: Bool
-  public let lastError: AIRoutingConfigurationError?
-}
-
-enum RoutingConfigurationReader {
-  static func validate(_ source: AIRoutingConfigurationSource) throws {
-    if case .https(let url) = source {
-      guard url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
-        url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
-        url.port.map({ (1...65_535).contains($0) }) ?? true
-      else { throw AIRoutingConfigurationError.invalidDocument }
+  func validateReplacement(of current: Self) throws {
+    guard revision >= current.revision else { throw AIRoutingConfigurationError.staleRevision }
+    guard revision != current.revision || self == current else {
+      throw AIRoutingConfigurationError.conflictingRevision
     }
   }
 
-  static func load(
-    _ source: AIRoutingConfigurationSource, session: URLSession,
-    now: @Sendable () -> Date
-  ) async throws -> Data {
-    try Task.checkCancellation()
-    switch source {
-    case .loader(let load): return try await load()
-    case .https(let url):
-      var request = URLRequest(url: url)
-      request.timeoutInterval = 20
-      request.httpShouldHandleCookies = false
-      request.setValue("application/json", forHTTPHeaderField: "Accept")
-      let (bytes, response) = try await session.bytes(for: request)
-      defer { bytes.task.cancel() }
-      guard let http = response as? HTTPURLResponse else {
-        throw AIRoutingConfigurationError.invalidDocument
-      }
-      guard (200..<300).contains(http.statusCode) else {
-        throw RoutingConfigurationHTTPFailure(
-          status: http.statusCode,
-          retryAt: HTTPRetryAfter.date(http.value(forHTTPHeaderField: "Retry-After"), now: now()))
-      }
-      var data = Data()
-      for try await byte in bytes {
-        guard data.count < AIRoutingConfiguration.maximumBytes else {
-          throw AIRoutingConfigurationError.invalidDocument
-        }
-        data.append(byte)
-      }
-      try Task.checkCancellation()
-      return data
-    }
-  }
-}
-
-struct RoutingConfigurationHTTPFailure: Error {
-  let status: Int
-  let retryAt: Date?
+  static let bundled = Self(revision: 0, routes: [
+    AIEndpoint(
+      id: "kilo", endpoint: ProviderHTTP.fixedURL("https://ai-gateway.kilo.ai/api/v1/chat/completions"),
+      modelsURL: ProviderHTTP.fixedURL("https://ai-gateway.kilo.ai/api/v1/models"),
+      preferredModelPrefixes: ["liquid/"], rateLimitCooldownSeconds: 3_600, rateLimitScope: .provider),
+    AIEndpoint(
+      id: "ovhCloud",
+      endpoint: ProviderHTTP.fixedURL("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/chat/completions"),
+      model: "gemma-4-26b-a4b", rateLimitCooldownSeconds: 60, rateLimitScope: .model),
+  ])
 }

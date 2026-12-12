@@ -1,40 +1,58 @@
 import Foundation
 
 actor AnonymousCloud {
+  private final class Selection: Sendable {
+    let id: String
+    let expiresAt: Date
+
+    init(id: String, expiresAt: Date) {
+      self.id = id
+      self.expiresAt = expiresAt
+    }
+  }
+
   private let session: URLSession
   private let now: @Sendable () -> Date
-  private var selectedModels: [AIEndpoint: (id: String, expiresAt: Date)] = [:]
+  private var selectedModels: [AIEndpoint: Selection] = [:]
 
   init(session: URLSession, now: @escaping @Sendable () -> Date) {
     self.session = session
     self.now = now
   }
 
-  func generate(_ messages: [ConversationMessage], route: AIEndpoint) async throws
-    -> AIReply
-  {
-    let provider = route.provider
-    let model = if let fixed = route.model { fixed } else { try await freeModel(for: route) }
+  func generate(
+    _ messages: [ConversationMessage], route: AIEndpoint,
+    beforeDispatch: @Sendable () async throws -> Void = {}
+  ) async throws -> AIReply {
+    let selection: Selection? = if route.model == nil { try await freeModel(for: route) } else { nil }
+    guard let model = route.model ?? selection?.id else { throw MobileAIError.invalidConfiguration }
     try Task.checkCancellation()
     var request = URLRequest(url: route.endpoint)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.httpBody = try JSONEncoder().encode(Request(model: model, messages: messages))
+    // Catalog lookup can suspend while the host removes or replaces the destination.
+    try await beforeDispatch()
     let data: Data
     do {
       data = try await perform(request, route: route)
     } catch {
-      selectedModels[route] = nil
+      // A delayed failure must not evict a newer selection for the same endpoint.
+      if let selection, selectedModels[route] === selection, !Task.isCancelled {
+        selectedModels[route] = nil
+      }
       throw error
     }
     let response: ChatResponse
     do { response = try JSONDecoder().decode(ChatResponse.self, from: data) } catch {
       throw RouteFailure(.invalidResponse, code: "invalid_chat_response")
     }
-    guard let choice = response.choices.first else { throw RouteFailure(.invalidResponse) }
+    guard response.choices.count == 1, let choice = response.choices.first else {
+      throw RouteFailure(.invalidResponse)
+    }
     if choice.message.refusal != nil || choice.finishReason == "content_filter" {
-      throw AutomaticAIError.refused(provider: provider, code: "content_filter")
+      throw AutomaticAIError.refused(provider: route.provider, code: "content_filter")
     }
     guard choice.finishReason == "stop", let text = choice.message.content,
       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -45,35 +63,32 @@ actor AnonymousCloud {
       totalTokens: response.usage?.totalTokens)
   }
 
-  private func freeModel(for route: AIEndpoint) async throws -> String {
-    if let cached = selectedModels[route], cached.expiresAt > now() { return cached.id }
+  private func freeModel(for route: AIEndpoint) async throws -> Selection {
+    if let cached = selectedModels[route], cached.expiresAt > now() { return cached }
     guard let url = route.modelsURL else {
       throw MobileAIError.invalidConfiguration
     }
     let data = try await perform(URLRequest(url: url), route: route)
+    if let cached = selectedModels[route], cached.expiresAt > now() { return cached }
     let catalog: Catalog
     do { catalog = try JSONDecoder().decode(Catalog.self, from: data) } catch {
       throw RouteFailure(.invalidResponse, code: "invalid_model_catalog")
     }
-    let free = catalog.data.filter {
-      $0.id.hasSuffix(":free") && !$0.id.hasPrefix("nvidia/")
-        && !(route.excludedModelPrefixes ?? []).contains(where: $0.id.hasPrefix)
-        && $0.pricing?.isFree == true
-    }
-    let preferred = (route.preferredModelPrefixes ?? []).compactMap { prefix in
-      free.first(where: { $0.id.hasPrefix(prefix) })
-    }.first
-    guard let model = preferred ?? free.first else {
+    guard let id = catalog.freeModelID(for: route) else {
       throw RouteFailure(.unavailable, code: "no_anonymous_free_model")
     }
+    let date = now()
     if selectedModels.count >= 64 {
-      selectedModels = selectedModels.filter { $0.value.expiresAt > now() }
-      if let oldest = selectedModels.min(by: { $0.value.expiresAt < $1.value.expiresAt }) {
+      selectedModels = selectedModels.filter { $0.value.expiresAt > date }
+      if selectedModels.count >= 64,
+        let oldest = selectedModels.min(by: { $0.value.expiresAt < $1.value.expiresAt })
+      {
         selectedModels[oldest.key] = nil
       }
     }
-    selectedModels[route] = (model.id, now().addingTimeInterval(300))
-    return model.id
+    let selection = Selection(id: id, expiresAt: date.addingTimeInterval(300))
+    selectedModels[route] = selection
+    return selection
   }
 
   private func perform(_ original: URLRequest, route: AIEndpoint) async throws -> Data {
@@ -145,15 +160,26 @@ actor AnonymousCloud {
         let completion: String
 
         var isFree: Bool {
-          let locale = Locale(identifier: "en_US_POSIX")
-          return Decimal(string: prompt, locale: locale) == 0
-            && Decimal(string: completion, locale: locale) == 0
+          let zero = /0(?:\.0+)?(?:[eE][+-]?[0-9]+)?/
+          return prompt.wholeMatch(of: zero) != nil && completion.wholeMatch(of: zero) != nil
         }
       }
       let id: String
       let pricing: Pricing?
     }
     let data: [Model]
-  }
 
+    func freeModelID(for route: AIEndpoint) -> String? {
+      let free = data.filter {
+        $0.id.utf8.count <= 256 && ProviderHTTP.isVisibleASCII($0.id)
+          && $0.id.hasSuffix(":free") && !$0.id.hasPrefix("nvidia/")
+          && !(route.excludedModelPrefixes ?? []).contains(where: $0.id.hasPrefix)
+          && $0.pricing?.isFree == true
+      }
+      for prefix in route.preferredModelPrefixes ?? [] {
+        if let model = free.first(where: { $0.id.hasPrefix(prefix) }) { return model.id }
+      }
+      return free.first?.id
+    }
+  }
 }

@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 final class LoopbackCallback: @unchecked Sendable {
-  private let queue = DispatchQueue(label: "Lino.ChatGPTCallback")
+  private let queue = DispatchQueue(label: "Lino.LoopbackCallback")
   private let listener: NWListener
   private let expectedState: String
   private let callbackPath: String
@@ -13,7 +13,8 @@ final class LoopbackCallback: @unchecked Sendable {
     bufferingPolicy: .bufferingNewest(1))
   // Network callbacks and this state are confined to queue.
   private var connections: [ObjectIdentifier: NWConnection] = [:]
-  private var accepted = false
+  private enum State { case listening, accepted, closed }
+  private var state: State = .listening
 
   init(state: String, allowsStatelessDenial: Bool = false) throws {
     expectedState = state
@@ -44,6 +45,8 @@ final class LoopbackCallback: @unchecked Sendable {
 
   func close() {
     queue.async {
+      guard self.state != .closed else { return }
+      self.state = .closed
       self.listener.cancel()
       for connection in self.connections.values { connection.cancel() }
       self.connections.removeAll()
@@ -53,6 +56,7 @@ final class LoopbackCallback: @unchecked Sendable {
   }
 
   private func listenerChanged(_ state: NWListener.State) {
+    guard self.state != .closed else { return }
     switch state {
     case .ready:
       guard let port = listener.port else {
@@ -70,12 +74,13 @@ final class LoopbackCallback: @unchecked Sendable {
   }
 
   private func accept(_ connection: NWConnection) {
-    guard !accepted, connections.count < 8 else { connection.cancel(); return }
+    guard state == .listening, connections.count < 8 else { connection.cancel(); return }
     let id = ObjectIdentifier(connection)
     connections[id] = connection
     connection.start(queue: queue)
-    queue.asyncAfter(deadline: .now() + 8) { [weak self] in
-      self?.connections.removeValue(forKey: id)?.cancel()
+    queue.asyncAfter(deadline: .now() + 8) { [weak self, weak connection] in
+      guard let self, let connection, self.connections[id] === connection else { return }
+      self.connections.removeValue(forKey: id)?.cancel()
     }
     receive(on: connection, buffered: Data())
   }
@@ -94,9 +99,8 @@ final class LoopbackCallback: @unchecked Sendable {
         self.receive(on: connection, buffered: request)
         return
       }
-      let callback = self.callbackURL(from: request)
-      let selected = self.accepted ? nil : callback
-      if selected != nil { self.accepted = true }
+      let selected = self.state == .listening ? self.callbackURL(from: request) : nil
+      if selected != nil { self.state = .accepted }
       self.respond(on: connection, callback: selected)
     }
   }
@@ -163,6 +167,7 @@ final class LoopbackCallback: @unchecked Sendable {
       }
       defer { group.cancelAll() }
       guard let value = try await group.next() else { throw MobileAIError.callbackUnavailable }
+      try Task.checkCancellation()
       return value
     }
   }

@@ -1,6 +1,4 @@
-import CryptoKit
 import Foundation
-import Security
 
 public struct ChatGPTPlanIdentity: Sendable, Equatable {
   public let name: String?
@@ -12,8 +10,14 @@ public actor ChatGPTPlanAccount {
   private let slot: String
   private let session: URLSession
   private let credentials: any PlanCredentialStore
-  private var busy = false
-  private var activeReply: Task<AIReply, Error>?
+  private enum Operation: Equatable {
+    case idle
+    case authorizing
+    case replying(Task<AIReply, Error>)
+    case signingOut
+  }
+
+  private var operation: Operation = .idle
 
   public init(appName: String, keychainService: String, accountSlot: String = "default") {
     self.init(
@@ -36,10 +40,10 @@ public actor ChatGPTPlanAccount {
   public func signIn(
     openAuthorization: @MainActor @Sendable (URL) async throws -> Void
   ) async throws -> ChatGPTPlanIdentity {
-    try beginOperation()
-    defer { busy = false }
+    try beginAuthorization()
+    defer { operation = .idle }
     let previous = try loadRegistration()
-    let host = try hostID()
+    let host = try credentials.hostID()
     let state = try AuthProtocol.randomValue()
     let nonce = try AuthProtocol.randomValue()
     let verifier = try AuthProtocol.randomValue()
@@ -87,9 +91,26 @@ public actor ChatGPTPlanAccount {
   }
 
   public func signOut() async throws {
-    try beginOperation(allowActiveReply: true)
-    defer { busy = false }
-    activeReply?.cancel()
+    try checkRequest()
+    let reply: Task<AIReply, Error>?
+    switch operation {
+    case .idle: reply = nil
+    case .replying(let task): reply = task
+    case .authorizing, .signingOut: throw MobileAIError.signInBusy
+    }
+    operation = .signingOut
+    defer { operation = .idle }
+    reply?.cancel()
+    do {
+      try await clearAndRevokeTokens()
+    } catch {
+      _ = await reply?.result
+      throw error
+    }
+    _ = await reply?.result
+  }
+
+  private func clearAndRevokeTokens() async throws {
     guard var registration = try loadRegistration(), let tokens = registration.tokens else {
       return
     }
@@ -114,23 +135,27 @@ public actor ChatGPTPlanAccount {
   func requestReply(_ generate: @escaping @Sendable (String) async throws -> AIReply) async throws
     -> AIReply
   {
-    try beginOperation()
+    try beginAuthorization()
     let token: String
     do {
       token = try await accessToken()
       try Task.checkCancellation()
     } catch {
-      busy = false
+      operation = .idle
       throw error
     }
-    let task = Task { try await generate(token) }
-    activeReply = task
-    busy = false
-    defer { activeReply = nil }
+    let task = Task {
+      try Task.checkCancellation()
+      return try await generate(token)
+    }
+    operation = .replying(task)
+    defer {
+      if operation == .replying(task) { operation = .idle }
+    }
     return try await withTaskCancellationHandler {
       let result = try await task.value
       try Task.checkCancellation()
-      guard !task.isCancelled else { throw CancellationError() }
+      guard operation == .replying(task), !task.isCancelled else { throw CancellationError() }
       return result
     } onCancel: {
       task.cancel()
@@ -179,13 +204,17 @@ public actor ChatGPTPlanAccount {
     return try JSONDecoder().decode(TokenResponse.self, from: data)
   }
 
-  private func beginOperation(allowActiveReply: Bool = false) throws {
+  private func beginAuthorization() throws {
+    try checkRequest()
+    guard operation == .idle else { throw MobileAIError.signInBusy }
+    operation = .authorizing
+  }
+
+  private func checkRequest() throws {
     guard !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
       throw MobileAIError.invalidConfiguration
     }
     try Task.checkCancellation()
-    guard !busy, allowActiveReply || activeReply == nil else { throw MobileAIError.signInBusy }
-    busy = true
   }
 
   private func loadRegistration() throws -> Registration? {
@@ -195,166 +224,6 @@ public actor ChatGPTPlanAccount {
 
   private func save(_ registration: Registration) throws {
     try credentials.write(JSONEncoder().encode(registration), for: slot)
-  }
-
-  private func hostID() throws -> String {
-    let key = "chatgpt-plan-host"
-    if let data = try credentials.read(key), let id = String(data: data, encoding: .utf8) {
-      return id
-    }
-    let id = "urn:uuid:\(UUID().uuidString.lowercased())"
-    do {
-      try credentials.insert(Data(id.utf8), for: key)
-    } catch MobileAIError.keychainFailure(errSecDuplicateItem) {
-      guard let data = try credentials.read(key), let existing = String(data: data, encoding: .utf8)
-      else {
-        throw MobileAIError.keychainFailure(errSecDuplicateItem)
-      }
-      return existing
-    }
-    return id
-  }
-}
-
-protocol PlanCredentialStore: Sendable {
-  func read(_ key: String) throws -> Data?
-  func insert(_ data: Data, for key: String) throws
-  func write(_ data: Data, for key: String) throws
-}
-
-private struct PlanKeychain: PlanCredentialStore {
-  let service: String
-
-  private func keychainQuery(_ key: String) throws -> [CFString: Any] {
-    guard !service.isEmpty else { throw MobileAIError.invalidConfiguration }
-    return [
-      kSecClass: kSecClassGenericPassword, kSecAttrService: service,
-      kSecAttrAccount: key, kSecUseDataProtectionKeychain: true,
-    ]
-  }
-
-  func read(_ key: String) throws -> Data? {
-    var query = try keychainQuery(key)
-    query[kSecReturnData] = true
-    query[kSecMatchLimit] = kSecMatchLimitOne
-    var result: CFTypeRef?
-    let status = SecItemCopyMatching(query as CFDictionary, &result)
-    if status == errSecItemNotFound { return nil }
-    guard status == errSecSuccess, let data = result as? Data else {
-      throw MobileAIError.keychainFailure(status)
-    }
-    return data
-  }
-
-  func insert(_ data: Data, for key: String) throws {
-    var query = try keychainQuery(key)
-    query[kSecValueData] = data
-    query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-    let status = SecItemAdd(query as CFDictionary, nil)
-    guard status == errSecSuccess else { throw MobileAIError.keychainFailure(status) }
-  }
-
-  func write(_ data: Data, for key: String) throws {
-    let query = try keychainQuery(key)
-    let status = SecItemUpdate(query as CFDictionary, [kSecValueData: data] as CFDictionary)
-    if status == errSecItemNotFound {
-      try insert(data, for: key)
-    } else if status != errSecSuccess {
-      throw MobileAIError.keychainFailure(status)
-    }
-  }
-}
-
-enum AuthProtocol {
-  static let issuer = "https://auth.openai.com"
-  static let resource = "https://api.openai.com/v1"
-  static let tokenEndpoint = ProviderHTTP.fixedURL("\(issuer)/api/accounts/oauth/token")
-  static let planScopes: Set<String> = [
-    "chatgpt.tokens.use.direct", "resource.invoke", "offline_access",
-  ]
-
-  static func randomValue() throws -> String {
-    var bytes = [UInt8](repeating: 0, count: 32)
-    let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-    guard status == errSecSuccess else { throw MobileAIError.invalidConfiguration }
-    return base64URL(Data(bytes))
-  }
-
-  static func pkceChallenge(for verifier: String) -> String {
-    base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
-  }
-
-  static func authorizeURL(
-    appName: String, hostID: String, clientID: String?,
-    state: String, nonce: String, verifier: String, redirect: URL
-  ) throws -> URL {
-    var fields = [
-      ("client_id", clientID ?? "dynamic_agent_client"),
-      ("ext_agent_host_id", hostID),
-      ("response_type", "code"), ("redirect_uri", redirect.absoluteString),
-      ("resource", resource),
-      ("scope", "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"),
-      ("state", state), ("nonce", nonce), ("code_challenge_method", "S256"),
-      ("code_challenge", pkceChallenge(for: verifier)),
-    ]
-    if clientID == nil { fields.append(("agent_name_hint", appName)) }
-    guard var url = URLComponents(string: "\(issuer)/api/accounts/authorize") else {
-      throw MobileAIError.invalidConfiguration
-    }
-    url.percentEncodedQuery = encoded(fields)
-    guard let result = url.url else { throw MobileAIError.invalidConfiguration }
-    return result
-  }
-
-  static func callback(
-    _ url: URL, expectedState: String, existingClientID: String?
-  ) throws -> (code: String, clientID: String) {
-    guard url.scheme == "http", url.host == "127.0.0.1", url.path == "/auth/callback",
-      let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
-    else {
-      throw MobileAIError.invalidCallback
-    }
-    var values: [String: String] = [:]
-    for item in items {
-      guard let value = item.value, values.updateValue(value, forKey: item.name) == nil else {
-        throw MobileAIError.invalidCallback
-      }
-    }
-    guard values["state"] == expectedState else { throw MobileAIError.invalidCallback }
-    if values["error"] == "access_denied" { throw MobileAIError.accessDenied }
-    guard values["error"] == nil, let code = values["code"], ProviderHTTP.isCredential(code),
-      let clientID = values["client_id"] ?? existingClientID, clientID != "dynamic_agent_client",
-      ProviderHTTP.isCredential(clientID),
-      existingClientID == nil || existingClientID == clientID
-    else {
-      throw MobileAIError.invalidCallback
-    }
-    return (code, clientID)
-  }
-
-  static func formRequest(_ url: URL, _ fields: [(String, String)]) -> URLRequest {
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-    request.httpBody = Data(encoded(fields).utf8)
-    return request
-  }
-
-  private static func encoded(_ fields: [(String, String)]) -> String {
-    let allowed = CharacterSet(
-      charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-    return fields.map { key, value in
-      guard let encoded = value.addingPercentEncoding(withAllowedCharacters: allowed) else {
-        preconditionFailure("Unable to encode OAuth form field")
-      }
-      return "\(key)=\(encoded)"
-    }
-    .joined(separator: "&")
-  }
-
-  private static func base64URL(_ data: Data) -> String {
-    data.base64EncodedString().replacingOccurrences(of: "+", with: "-")
-      .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
   }
 }
 
@@ -391,8 +260,8 @@ private struct TokenResponse: Decodable {
       self.scope.map { Set($0.split(whereSeparator: \.isWhitespace).map(String.init)) }
       ?? previous?.scopes ?? []
     guard AuthProtocol.planScopes.isSubset(of: scopes) else { throw MobileAIError.accessDenied }
-    guard tokenType.lowercased() == "bearer", ProviderHTTP.isCredential(accessToken),
-      let refresh = refreshToken ?? previous?.refreshToken, ProviderHTTP.isCredential(refresh),
+    guard tokenType.lowercased() == "bearer", ProviderHTTP.isVisibleASCII(accessToken),
+      let refresh = refreshToken ?? previous?.refreshToken, ProviderHTTP.isVisibleASCII(refresh),
       expiresIn > 0
     else { throw MobileAIError.invalidCredential }
     return PlanTokens(
